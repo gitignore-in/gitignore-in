@@ -2,6 +2,9 @@
 coverage:
   paths:
     - coverage.lcov
+  # Fail the octocov check when total coverage drops below this floor.
+  # Current coverage is about 90%, so this leaves headroom for small changes.
+  acceptable: current >= 85%
 testExecutionTime:
   if: true
 diff:
