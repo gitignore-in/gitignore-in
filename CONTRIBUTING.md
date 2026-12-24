@@ -26,6 +26,24 @@ Releases are cut from `main`. The release workflow is:
    - Opens a PR from `release/v<version>` into `main`.
 2. **Review and merge the release PR**: CI runs `cargo publish --dry-run` against the release branch.
 3. **Create a GitHub release** tagged `v<version>`: this triggers `cargo publish` (production) and the binary release workflow.
+4. **Downstream cascade (automatic)**: once the release is published (`release: released`), the
+   `prepare downstream release updates` workflow (`.github/workflows/prepare-downstream-release.yml`)
+   sends a `gitignore-in-release-published` repository dispatch to
+   `gitignore-in/homebrew-gitignore-in` and `gitignore-in/gh-action` so that each can prepare its own
+   release update. The release is not fully rolled out until those downstream updates are reviewed
+   and merged in their repositories.
+
+### Downstream cascade
+
+- The dispatch uses the `DOWNSTREAM_RELEASE_PAT` repository secret. If it is missing, the
+  workflow fails at its first step.
+- If a dispatch fails, check the run of `prepare downstream release updates` in the Actions tab. The
+  workflow can be re-run manually with `workflow_dispatch` by passing the release tag (for example,
+  `v0.2.0`).
+- Separately, `rehearse downstream release preparation`
+  (`.github/workflows/rehearse-downstream-on-main.yml`) runs on every push to `main` and sends the
+  same event with `mode: dry-run` to both downstream repositories. Treat it as a rehearsal of the
+  cascade, not as a release step.
 
 ### Why both Cargo.toml and Cargo.lock must be updated
 
