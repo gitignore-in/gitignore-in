@@ -4,6 +4,7 @@ coverage:
     - coverage.lcov
 testExecutionTime:
   if: true
+  acceptable: 1 min
 diff:
   datastores:
     - artifact://${GITHUB_REPOSITORY}
