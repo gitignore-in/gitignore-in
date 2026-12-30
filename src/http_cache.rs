@@ -11,11 +11,17 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 fn resolve_cache_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(xdg).join("gitignore-in"));
+    cache_dir_from(
+        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+fn cache_dir_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    match xdg.map(Path::new).filter(|path| path.is_absolute()) {
+        Some(path) => Some(path.join("gitignore-in")),
+        None => Some(Path::new(home?).join(".cache").join("gitignore-in")),
     }
-    let home = std::env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".cache").join("gitignore-in"))
 }
 
 fn body_path(dir: &Path, hash: u64) -> PathBuf {
@@ -171,5 +177,22 @@ mod tests {
         );
         assert!(get_from_dir(tmp.path(), url_b).is_none());
         assert!(get_from_dir(tmp.path(), url_a).is_some());
+    }
+
+    #[test]
+    fn cache_dir_prefers_absolute_xdg_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().to_str().unwrap();
+        assert_eq!(
+            cache_dir_from(Some(home), None),
+            Some(root.path().join("gitignore-in"))
+        );
+        for xdg in [None, Some(""), Some("relative-cache")] {
+            assert_eq!(
+                cache_dir_from(xdg, Some(home)),
+                Some(root.path().join(".cache/gitignore-in"))
+            );
+            assert_eq!(cache_dir_from(xdg, None), None);
+        }
     }
 }
