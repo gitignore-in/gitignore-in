@@ -14,23 +14,8 @@ pub(crate) struct TemplateCache {
     pub gi: std::collections::HashMap<String, String>,
 }
 
-const MAX_TEMPLATE_CACHE_BYTES: usize = 200 * 1024 * 1024;
-const MAX_GENERATED_OUTPUT_BYTES: usize = 200 * 1024 * 1024;
-
-#[derive(Clone, Copy)]
-struct BuildLimits {
-    cache_bytes: usize,
-    output_bytes: usize,
-}
-
-impl Default for BuildLimits {
-    fn default() -> Self {
-        Self {
-            cache_bytes: MAX_TEMPLATE_CACHE_BYTES,
-            output_bytes: MAX_GENERATED_OUTPUT_BYTES,
-        }
-    }
-}
+// Bound cache and output independently, as repeated sections reuse cached content.
+const MAX_BUILD_BYTES: usize = 200 * 1024 * 1024;
 
 fn build_with(
     script: GitIgnoreIn,
@@ -38,7 +23,14 @@ fn build_with(
     load_gi: impl Fn(&str) -> std::io::Result<String>,
     seed: TemplateCache,
 ) -> std::io::Result<String> {
-    build_with_limits(script, load_gibo, load_gi, seed, BuildLimits::default())
+    build_with_limits(
+        script,
+        load_gibo,
+        load_gi,
+        seed,
+        MAX_BUILD_BYTES,
+        MAX_BUILD_BYTES,
+    )
 }
 
 fn build_with_limits(
@@ -46,78 +38,41 @@ fn build_with_limits(
     load_gibo: impl Fn(&str) -> std::io::Result<String>,
     load_gi: impl Fn(&str) -> std::io::Result<String>,
     seed: TemplateCache,
-    limits: BuildLimits,
+    cache_limit: usize,
+    output_limit: usize,
 ) -> std::io::Result<String> {
     let mut result = String::new();
     for line in GENERATED_HEADER_LINES {
-        append_generated_output(&mut result, line, limits.output_bytes)?;
-        append_generated_output(&mut result, "\n", limits.output_bytes)?;
+        append_generated_output(&mut result, line, output_limit)?;
+        append_generated_output(&mut result, "\n", output_limit)?;
     }
     let mut gibo_cache = seed.gibo;
     let mut gi_cache = seed.gi;
     let mut cache_bytes = template_cache_bytes(&gibo_cache, &gi_cache);
-    check_aggregate_size(cache_bytes, limits.cache_bytes, "template cache")?;
+    check_aggregate_size(cache_bytes, cache_limit, "template cache")?;
+    let load_gibo: &dyn Fn(&str) -> std::io::Result<String> = &load_gibo;
+    let load_gi: &dyn Fn(&str) -> std::io::Result<String> = &load_gi;
     for statement in script.content {
-        match statement {
+        let (command, target, cache, load) = match statement {
             GitIgnoreStatement::Comment(Comment::Content(c)) => {
                 // `c` already contains the leading `#` (e.g. `# my comment`).
                 // Prefixing `# ` produces `# # my comment` in the output
                 // .gitignore.  This double-hash is the encoding contract that
                 // restore() relies on to distinguish user comments from
                 // section headers (`# gibo dump …` / `# gi …`).
-                append_generated_output(&mut result, &format!("# {c}\n"), limits.output_bytes)?;
+                append_generated_output(&mut result, &format!("# {c}\n"), output_limit)?;
+                continue;
             }
             GitIgnoreStatement::Meaningless(Meaningless::Content(m)) => {
                 if m.is_empty() {
-                    append_generated_output(&mut result, "\n", limits.output_bytes)?;
+                    append_generated_output(&mut result, "\n", output_limit)?;
                 }
+                continue;
             }
             GitIgnoreStatement::Gibo(Gibo::Target(target)) => {
-                let content = match gibo_cache.entry(target.clone()) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let fetched = load_gibo(&target)?;
-                        validate_generated_section_content("gibo dump", &target, &fetched)?;
-                        cache_bytes = checked_aggregate_size(
-                            cache_bytes,
-                            target.len().saturating_add(fetched.len()),
-                            limits.cache_bytes,
-                            "template cache",
-                        )?;
-                        entry.insert(fetched)
-                    }
-                };
-                append_generated_output(&mut result, &separator(), limits.output_bytes)?;
-                append_generated_output(
-                    &mut result,
-                    &format!("# gibo dump {target}\n"),
-                    limits.output_bytes,
-                )?;
-                push_external_content(&mut result, content, limits.output_bytes)?;
+                ("gibo dump", target, &mut gibo_cache, load_gibo)
             }
-            GitIgnoreStatement::Gi(Gi::Target(target)) => {
-                let content = match gi_cache.entry(target.clone()) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let fetched = load_gi(&target)?;
-                        validate_generated_section_content("gi", &target, &fetched)?;
-                        cache_bytes = checked_aggregate_size(
-                            cache_bytes,
-                            target.len().saturating_add(fetched.len()),
-                            limits.cache_bytes,
-                            "template cache",
-                        )?;
-                        entry.insert(fetched)
-                    }
-                };
-                append_generated_output(&mut result, &separator(), limits.output_bytes)?;
-                append_generated_output(
-                    &mut result,
-                    &format!("# gi {target}\n"),
-                    limits.output_bytes,
-                )?;
-                push_external_content(&mut result, content, limits.output_bytes)?;
-            }
+            GitIgnoreStatement::Gi(Gi::Target(target)) => ("gi", target, &mut gi_cache, load_gi),
             GitIgnoreStatement::Echo(Echo::Content(echo)) => {
                 if echo.starts_with("# gibo dump ") || echo.starts_with("# gi ") {
                     return Err(std::io::Error::new(
@@ -128,8 +83,9 @@ fn build_with_limits(
                         ),
                     ));
                 }
-                append_generated_output(&mut result, &separator(), limits.output_bytes)?;
-                append_generated_output(&mut result, &format!("{echo}\n"), limits.output_bytes)?;
+                append_generated_output(&mut result, &separator(), output_limit)?;
+                append_generated_output(&mut result, &format!("{echo}\n"), output_limit)?;
+                continue;
             }
             GitIgnoreStatement::Invalid(Invalid::Line { reason, .. }) => {
                 return Err(std::io::Error::new(
@@ -137,7 +93,26 @@ fn build_with_limits(
                     reason,
                 ));
             }
-        }
+        };
+        append_generated_output(&mut result, &separator(), output_limit)?;
+        append_generated_output(
+            &mut result,
+            &format!("# {command} {target}\n"),
+            output_limit,
+        )?;
+        let content = match cache.entry(target) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let fetched = load(entry.key())?;
+                validate_generated_section_content(command, entry.key(), &fetched)?;
+                cache_bytes = cache_bytes
+                    .saturating_add(entry.key().len())
+                    .saturating_add(fetched.len());
+                check_aggregate_size(cache_bytes, cache_limit, "template cache")?;
+                entry.insert(fetched)
+            }
+        };
+        push_external_content(&mut result, content, output_limit)?;
     }
     Ok(result)
 }
@@ -190,17 +165,6 @@ fn append_generated_output(
     )?;
     result.push_str(content);
     Ok(())
-}
-
-fn checked_aggregate_size(
-    current: usize,
-    added: usize,
-    limit: usize,
-    subject: &str,
-) -> std::io::Result<usize> {
-    let total = current.saturating_add(added);
-    check_aggregate_size(total, limit, subject)?;
-    Ok(total)
 }
 
 fn check_aggregate_size(total: usize, limit: usize, subject: &str) -> std::io::Result<()> {
@@ -350,10 +314,8 @@ echo hello
             |_| Err(std::io::Error::other("no gibo")),
             |_| Err(std::io::Error::other("no gi")),
             seed,
-            BuildLimits {
-                cache_bytes: 10,
-                output_bytes: usize::MAX,
-            },
+            10,
+            usize::MAX,
         )
         .unwrap_err();
 
@@ -361,19 +323,20 @@ echo hello
     }
 
     #[test]
-    fn build_rejects_new_cache_entry_over_aggregate_limit() {
-        let err = build_with_limits(
-            parse_text("gi Rust\n"),
-            |_| Err(std::io::Error::other("no gibo")),
-            |_| Ok("content".to_string()),
-            Default::default(),
-            BuildLimits {
-                cache_bytes: 10,
-                output_bytes: usize::MAX,
-            },
-        )
-        .unwrap_err();
-
+    fn both_loaders_share_one_budget_and_reuse_cached_entries() {
+        let build = |limit| {
+            build_with_limits(
+                parse_text("gi Rust\ngi Rust\ngibo dump Rust\n"),
+                |_| Ok("content".to_string()),
+                |_| Ok("content".to_string()),
+                Default::default(),
+                limit,
+                usize::MAX,
+            )
+        };
+        // Each loader caches a 4-byte key and 7 bytes of content once.
+        assert!(build(22).is_ok());
+        let err = build(21).unwrap_err();
         assert!(err.to_string().contains("aggregate template cache exceeds"));
     }
 
@@ -384,10 +347,8 @@ echo hello
             |_| Err(std::io::Error::other("no gibo")),
             |_| Err(std::io::Error::other("no gi")),
             Default::default(),
-            BuildLimits {
-                cache_bytes: usize::MAX,
-                output_bytes: usize::MAX,
-            },
+            usize::MAX,
+            usize::MAX,
         )
         .unwrap();
         let err = build_with_limits(
@@ -395,10 +356,8 @@ echo hello
             |_| Err(std::io::Error::other("no gibo")),
             |_| Err(std::io::Error::other("no gi")),
             Default::default(),
-            BuildLimits {
-                cache_bytes: usize::MAX,
-                output_bytes: header.len(),
-            },
+            usize::MAX,
+            header.len(),
         )
         .unwrap_err();
 
