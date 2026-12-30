@@ -128,7 +128,9 @@ stderr only when stderr is a terminal, and `--quiet` suppresses them explicitly.
 Exit status values are:
 
 - `0`: success
-- `1`: unexpected internal or provider failure
+- `1`: unexpected internal or provider failure, or `gitignore.in search` found
+  no matching templates (the message `No templates matched: <query>` is written
+  to stderr and stdout stays empty)
 - `2`: invalid user input or a missing expected file
 - `13`: permission denied
 - `75`: temporary I/O or network failure
